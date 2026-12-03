@@ -1,0 +1,186 @@
+import time
+import re
+import requests
+from bs4 import BeautifulSoup
+import pandas as pd
+import numpy as np
+import seaborn as sns
+import matplotlib.pyplot as plt
+
+# Base URL and Headers
+BASE_URL = "https://webscraper.io/test-sites/e-commerce/static/computers/laptops"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    )
+}
+
+# Fallback HTML provided in the exam paper (used if offline)
+FALLBACK_HTML = """
+<div class="thumbnail">
+    <h4 class="price">$295.99</h4>
+    <a class="title" title="Asus VivoBook X441NA">Asus Vivo...</a>
+    <p class="description">Asus VivoBook X441NA, 14", Celeron N3350, 4GB, 500GB, Linux</p>
+    <p class="review-count">14 reviews</p>
+</div>
+<div class="thumbnail">
+    <h4 class="price">$489.99</h4>
+    <a class="title" title="Lenovo V510">Lenovo V510</a>
+    <p class="description">Lenovo V510, 15.6" HD, Core i3-6006U, 8GB, 1TB, Windows 10</p>
+    <p class="review-count">9 reviews</p>
+</div>
+"""
+
+
+def parse_products(html_content):
+    """Parses HTML content and extracts laptop details using BeautifulSoup and Regex."""
+    soup = BeautifulSoup(html_content, "html.parser")
+    items = soup.find_all("div", class_="thumbnail")
+    extracted = []
+
+    for item in items:
+        # Extract Title (prefer full title from 'title' attribute if available)
+        title_tag = item.find("a", class_="title")
+        if title_tag:
+            title = title_tag.get("title") or title_tag.get_text(strip=True)
+        else:
+            title = np.nan
+
+        # Extract Price and convert to float
+        price_tag = item.find("h4", class_="price")
+        if price_tag:
+            price_text = price_tag.get_text(strip=True).replace("$", "").replace(",", "")
+            price = float(price_text)
+        else:
+            price = np.nan
+
+        # Extract Description
+        desc_tag = item.find("p", class_="description")
+        description = desc_tag.get_text(strip=True) if desc_tag else ""
+
+        # Extract Review Count as integer
+        review_tag = item.find("p", class_="review-count")
+        if review_tag:
+            rev_match = re.search(r"\d+", review_tag.get_text(strip=True))
+            reviews = int(rev_match.group()) if rev_match else 0
+        else:
+            reviews = 0
+
+        # Extract Screen Size using Regex (e.g., 15.6" or 14")
+        screen_match = re.search(r'(\d+(?:\.\d+)?)\s*"', description)
+        screen_size = f'{screen_match.group(1)}"' if screen_match else np.nan
+
+        # Extract RAM using Regex (e.g., 4GB, 8GB, 16GB)
+        ram_match = re.search(r"\b(\d+)\s*GB\b", description, re.IGNORECASE)
+        if ram_match:
+            ram_gb = int(ram_match.group(1))
+            ram_str = f"{ram_gb}GB"
+        else:
+            ram_gb = np.nan
+            ram_str = np.nan
+
+        extracted.append({
+            "Title": title,
+            "Price": price,
+            "Description": description,
+            "Review_Count": reviews,
+            "Screen_Size": screen_size,
+            "RAM": ram_str,
+            "RAM_GB": ram_gb,
+        })
+
+    return extracted
+
+
+def scrape_laptops():
+    """Scrapes pages 1 to 3 from the target site, falling back to offline HTML on error."""
+    all_laptops = []
+    try:
+        for page in range(1, 4):
+            print(f"Scraping page {page}...")
+            response = requests.get(
+                BASE_URL,
+                params={"page": page},
+                headers=HEADERS,
+                timeout=10,
+            )
+            response.raise_for_status()
+            all_laptops.extend(parse_products(response.text))
+
+            # Delay between requests to avoid overloading the server
+            if page < 3:
+                time.sleep(1)
+
+    except requests.exceptions.RequestException as e:
+        print(f"\n[Warning] Network error occurred while scraping: {e}")
+        print("[Info] Switching to fallback HTML data...\n")
+        all_laptops = parse_products(FALLBACK_HTML)
+
+    return all_laptops
+
+
+def main():
+    # 1 & 2. Scrape and parse data
+    laptop_data = scrape_laptops()
+
+    # 3. Store in DataFrame
+    df = pd.DataFrame(laptop_data)
+
+    print("=" * 60)
+    print(f"Total Laptops Scraped: {len(df)}")
+    print("=" * 60)
+
+    # Cheapest laptop with >= 8 GB RAM
+    ram_8_plus = df[df["RAM_GB"] >= 8]
+    if not ram_8_plus.empty:
+        cheapest_8gb = ram_8_plus.loc[ram_8_plus["Price"].idxmin()]
+        print("\nCheapest Laptop with >= 8 GB RAM:")
+        print(f"  Title : {cheapest_8gb['Title']}")
+        print(f"  Price : ${cheapest_8gb['Price']:.2f}")
+        print(f"  RAM   : {cheapest_8gb['RAM']}")
+        print(f"  Screen: {cheapest_8gb['Screen_Size']}")
+    else:
+        print("\nNo laptops found with >= 8 GB RAM.")
+
+    # Average price per RAM size
+    print("\nAverage Price per RAM Size:")
+    avg_price_ram = (
+        df.dropna(subset=["RAM_GB"])
+        .groupby(["RAM_GB", "RAM"])["Price"]
+        .mean()
+        .reset_index()
+        .sort_values("RAM_GB")
+    )
+    for _, row in avg_price_ram.iterrows():
+        print(f"  {row['RAM']:<6}: ${row['Price']:.2f}")
+
+    # Top 5 by review count
+    print("\nTop 5 Laptops by Review Count:")
+    top_5_reviews = df.sort_values(by="Review_Count", ascending=False).head(5)
+    print(
+        top_5_reviews[["Title", "Price", "RAM", "Review_Count"]].to_string(index=False)
+    )
+
+    # Save to laptops.csv (excluding helper numeric RAM_GB column for clean output)
+    output_df = df.drop(columns=["RAM_GB"])
+    output_df.to_csv("laptops.csv", index=False)
+    print("\nData successfully saved to 'laptops.csv'.")
+
+    # 4. Plot a seaborn boxplot of price by RAM size
+    plot_df = df.dropna(subset=["RAM_GB"]).sort_values("RAM_GB")
+    if not plot_df.empty:
+        plt.figure(figsize=(8, 5))
+        sns.boxplot(data=plot_df, x="RAM", y="Price", palette="Set2", hue="RAM", legend=False)
+        plt.title("Laptop Price Distribution by RAM Size")
+        plt.xlabel("RAM Size")
+        plt.ylabel("Price ($)")
+        plt.grid(axis="y", linestyle="--", alpha=0.6)
+        plt.tight_layout()
+        plt.savefig("price_by_ram_boxplot.png")
+        plt.show()
+
+
+if __name__ == "__main__":
+    main()
